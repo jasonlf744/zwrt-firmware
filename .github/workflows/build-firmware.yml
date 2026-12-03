@@ -1,0 +1,238 @@
+name: ZWRT Cloud Build
+
+# 在 GitHub Actions 上云编译 ZWRT 固件（ImmortalWrt + Linux 7.3）
+# 用法：把本文件放到你自己仓库的 .github/workflows/ 下，然后 Actions 里手动触发。
+# 不需要 fork 上游：默认直接 checkout fxfall/ZWRT 的 master 来编译。
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: '目标机型 profile'
+        required: true
+        default: 'zte_f7005mv3'
+        type: choice
+        options:
+          - zte_f7005mv3
+          - star_sg350h
+          - cmdc_hx5-9salite
+          - zte_g7615
+          - zte_g7615av5
+          - zte_zxslc-sr1010
+          - zte_zxslc-sr1010-max
+          - skyworth_sk-d849n-cu
+      ref:
+        description: '上游分支/标签/提交（默认 master；想锁版本就填 40 位 sha）'
+        required: true
+        default: 'master'
+      with_initramfs:
+        description: '同时生成 initramfs（RAM 启动救砖镜像）'
+        required: true
+        type: boolean
+        default: true
+      ccache:
+        description: '启用 ccache（首次无收益，二次构建明显加速）'
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zwrt-build-${{ github.event.inputs.device }}-${{ github.event.inputs.ref }}
+  cancel-in-progress: true
+
+env:
+  DEVICE: ${{ github.event.inputs.device }}
+  ZWRT_REPO: fxfall/ZWRT
+  BUILD_DIR: bin/targets/zte/zx279133
+
+jobs:
+  build:
+    name: build-${{ github.event.inputs.device }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      # ---------- 1. 取上游源码（匿名 clone，不需要 fork，也不需要 PAT）----------
+      - name: Clone ZWRT upstream
+        run: |
+          set -eu
+          REF="${{ github.event.inputs.ref }}"
+          git init -q .
+          git remote add origin "https://github.com/${ZWRT_REPO}.git"
+          if ! git fetch -q --depth 1 origin "${REF}"; then
+            echo "::warning::取 ${REF} 失败，回退到 master"
+            git fetch -q --depth 1 origin master
+          fi
+          git checkout -q --detach FETCH_HEAD
+          SHA="$(git rev-parse HEAD)"
+          echo "ZWRT_SHA=${SHA}" >> "$GITHUB_ENV"
+          echo "编译上游提交：${SHA} ($(git log -1 --format=%s | cut -c1-80))"
+          echo "### ZWRT 提交 \`${SHA}\`" >> "$GITHUB_STEP_SUMMARY"
+
+      # ---------- 2. 腾磁盘（关键，默认只剩 14GB，编译要 25GB+）----------
+      - name: Free up runner disk space
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          # 保留 swap：跑掉 swap 能多 4GB 盘，但换来链接阶段 OOM 的风险，不划算
+          swap-storage: false
+
+      # ---------- 3. 安装 ImmortalWrt 编译依赖 ----------
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext \
+            gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 \
+            libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev libz-dev \
+            lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf python3 \
+            python3-pip python3-ply python3-docutils python3-pyelftools qemu-utils re2c rsync \
+            scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd \
+            zlib1g-dev zstd time
+          df -h /
+
+      # ---------- 4. 缓存：源码包 dl/ 与 ccache ----------
+      - name: Restore download cache
+        uses: actions/cache/restore@v4
+        with:
+          path: dl
+          key: zwrt-dl-${{ env.DEVICE }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-dl-${{ env.DEVICE }}-
+            zwrt-dl-
+
+      - name: Restore ccache
+        if: ${{ github.event.inputs.ccache == 'true' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.ccache
+          key: zwrt-ccache-${{ env.DEVICE }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-ccache-${{ env.DEVICE }}-
+
+      # ---------- 5. feeds ----------
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      # ---------- 6. 生成 .config 并校验机型真的被选中 ----------
+      - name: Prepare and verify .config
+        run: |
+          set -eu
+          cat > .config <<EOF
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y
+          EOF
+
+          if [ "${{ github.event.inputs.with_initramfs }}" = "true" ]; then
+            echo "CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y" >> .config
+          fi
+
+          if [ "${{ github.event.inputs.ccache }}" = "true" ]; then
+            {
+              echo "CONFIG_CCACHE=y"
+              echo 'CONFIG_CCACHE_DIR="$HOME/.ccache"'
+            } >> .config
+          fi
+
+          make defconfig
+
+          echo "=== 生效的关键配置 ==="
+          grep -E '^CONFIG_TARGET_zte|^CONFIG_TARGET_ROOTFS_INITRAMFS|^CONFIG_CCACHE|^CONFIG_PACKAGE_(kmod-zte-npu|kmod-zte-npu-pon|zte-core|zte-pon-tools|npu-qos)=' .config || true
+
+          grep -q "^CONFIG_TARGET_zte_zx279133_DEVICE_${DEVICE}=y" .config \
+            || { echo "::error::机型 ${DEVICE} 没有被选中，检查 profile 名称"; exit 1; }
+
+          cp .config .config.build
+
+      # ---------- 7. 下载源码包 ----------
+      - name: Download source tarballs
+        run: |
+          make download -j"$(nproc)" || make download -j1 -i || true
+
+      # ---------- 8. 编译 ----------
+      - name: Build firmware
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" 2>&1 | tee build.log
+          echo "=== 产物 ==="
+          ls -lh "${BUILD_DIR}" || true
+
+      # ---------- 9. 收集产物 ----------
+      - name: Collect artifacts
+        if: always()
+        run: |
+          mkdir -p out
+          if [ -d "${BUILD_DIR}" ]; then
+            find "${BUILD_DIR}" -maxdepth 1 -type f \
+              \( -name '*.bin' -o -name '*.itb' -o -name '*.img' -o -name 'sha256sums' \) \
+              -exec cp -v {} out/ \;
+          fi
+          ls -lh out || true
+
+          if [ -f out/sha256sums ]; then
+            {
+              echo "### 固件校验值"
+              echo '```'
+              cat out/sha256sums
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Fail if nothing was produced
+        run: |
+          shopt -s nullglob
+          files=(out/*.bin out/*.itb out/*.img)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::没有生成任何固件，请看下面的构建日志"
+            exit 1
+          fi
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-${{ env.DEVICE }}-${{ env.ZWRT_SHA }}
+          path: out/*
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-buildlog-${{ env.DEVICE }}-${{ github.run_id }}
+          path: |
+            build.log
+            .config.build
+          if-no-files-found: ignore
+          retention-days: 7
+
+      # ---------- 10. 回写缓存（失败不影响构建结果）----------
+      - name: Save download cache
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: dl
+          key: zwrt-dl-${{ env.DEVICE }}-${{ github.run_id }}
+
+      - name: Save ccache
+        if: ${{ always() && github.event.inputs.ccache == 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.ccache
+          key: zwrt-ccache-${{ env.DEVICE }}-${{ github.run_id }}
